@@ -19,11 +19,13 @@ use objc2_quartz_core::{kCAGravityTopLeft, CALayer, CATransaction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
 use std::ffi::c_void;
+use std::fmt;
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{self, size_of};
 use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::ptr::{self, slice_from_raw_parts_mut, NonNull};
+use std::sync::{Arc, Mutex, PoisonError};
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -108,6 +110,14 @@ pub struct CGImpl<D, W> {
     width: usize,
     /// The height of the underlying buffer.
     height: usize,
+    /// The buffer handed out by `buffer_mut`. It is kept between frames, so that after
+    /// `present` it still holds the presented frame, and the next frame can redraw only what
+    /// changed (see `age`). Core Animation gets a copy of it instead (see `present`).
+    back: util::PixelBuffer,
+    /// `back` holds exactly the last presented frame.
+    back_is_presented: bool,
+    /// Buffers that Core Animation is done with, reused for the next copies.
+    pool: Arc<FramePool>,
     window_handle: W,
     _display: PhantomData<D>,
 }
@@ -242,6 +252,9 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
             color_space,
             width,
             height,
+            back: util::PixelBuffer(Vec::new()),
+            back_is_presented: false,
+            pool: Arc::default(),
             _display: PhantomData,
             window_handle: window_src,
         })
@@ -253,23 +266,67 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
     }
 
     fn resize(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<(), SoftBufferError> {
-        self.width = width.get() as usize;
-        self.height = height.get() as usize;
+        let (width, height) = (width.get() as usize, height.get() as usize);
+        if (width, height) != (self.width, self.height) {
+            self.width = width;
+            self.height = height;
+            // The last frame does not fit any more.
+            self.back_is_presented = false;
+        }
         Ok(())
     }
 
     fn buffer_mut(&mut self) -> Result<BufferImpl<'_, D, W>, SoftBufferError> {
-        Ok(BufferImpl {
-            buffer: util::PixelBuffer(vec![0; self.width * self.height]),
-            imp: self,
-        })
+        let len = self.width * self.height;
+        if self.back.len() != len {
+            self.back = util::PixelBuffer(vec![0; len]);
+            self.back_is_presented = false;
+        }
+        // From here on the caller may change the buffer: unless it is presented, it no longer
+        // holds the last presented frame.
+        let age = if mem::take(&mut self.back_is_presented) {
+            1
+        } else {
+            0
+        };
+        Ok(BufferImpl { imp: self, age })
+    }
+}
+
+impl<D, W> CGImpl<D, W> {
+    /// A buffer the size of `back` for Core Animation: a free one from the pool, or a new one.
+    fn frame_buffer(&self) -> Box<[u32]> {
+        let len = self.back.len();
+        let mut free = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Buffers of another size are left from before a resize: drop them.
+        while let Some(buffer) = free.pop() {
+            if buffer.len() == len {
+                return buffer;
+            }
+        }
+        drop(free);
+        vec![0; len].into_boxed_slice()
+    }
+}
+
+/// How many free buffers to keep. Core Animation holds on to the current contents and at most
+/// one more image while committing, so two are enough to never allocate in steady state.
+const POOL_SIZE: usize = 2;
+
+/// Buffers that Core Animation released.
+#[derive(Default)]
+struct FramePool(Mutex<Vec<Box<[u32]>>>);
+
+impl fmt::Debug for FramePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FramePool").finish_non_exhaustive()
     }
 }
 
 #[derive(Debug)]
 pub struct BufferImpl<'a, D, W> {
     imp: &'a mut CGImpl<D, W>,
-    buffer: util::PixelBuffer,
+    age: u8,
 }
 
 impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_, D, W> {
@@ -283,41 +340,50 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
 
     #[inline]
     fn pixels(&self) -> &[u32] {
-        &self.buffer
+        &self.imp.back
     }
 
     #[inline]
     fn pixels_mut(&mut self) -> &mut [u32] {
-        &mut self.buffer
+        &mut self.imp.back
     }
 
     fn age(&self) -> u8 {
-        0
+        self.age
     }
 
     fn present(self) -> Result<(), SoftBufferError> {
-        unsafe extern "C-unwind" fn release(
-            _info: *mut c_void,
-            data: NonNull<c_void>,
-            size: usize,
-        ) {
+        unsafe extern "C-unwind" fn release(info: *mut c_void, data: NonNull<c_void>, size: usize) {
             let data = data.cast::<u32>();
             let slice = slice_from_raw_parts_mut(data.as_ptr(), size / size_of::<u32>());
             // SAFETY: This is the same slice that we passed to `Box::into_raw` below.
-            drop(unsafe { Box::from_raw(slice) })
+            let buffer = unsafe { Box::from_raw(slice) };
+            // SAFETY: This is the `Arc` that we passed to `Arc::into_raw` below.
+            let pool = unsafe { Arc::from_raw(info.cast_const().cast::<FramePool>()) };
+            let mut free = pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if free.len() < POOL_SIZE {
+                free.push(buffer);
+            }
         }
 
+        let imp = self.imp;
+
+        // Core Animation may read the pixels of the image for as long as it keeps the image, so
+        // it gets a copy: `back` stays ours, and keeps this frame for the next one.
+        let mut frame = imp.frame_buffer();
+        frame.copy_from_slice(&imp.back);
+
         let data_provider = {
-            let len = self.buffer.len() * size_of::<u32>();
-            let buffer: *mut [u32] = Box::into_raw(self.buffer.0.into_boxed_slice());
+            let len = frame.len() * size_of::<u32>();
+            let buffer: *mut [u32] = Box::into_raw(frame);
             // Convert slice pointer to thin pointer.
             let data_ptr = buffer.cast::<c_void>();
+            // The `release` callback returns the buffer to the pool, which it keeps alive.
+            let info = Arc::into_raw(imp.pool.clone()).cast_mut().cast::<c_void>();
 
-            // SAFETY: The data pointer and length are valid.
-            // The info pointer can safely be NULL, we don't use it in the `release` callback.
-            unsafe {
-                CGDataProvider::with_data(ptr::null_mut(), data_ptr, len, Some(release)).unwrap()
-            }
+            // SAFETY: The data pointer and length are valid, and so is the info pointer, which
+            // the `release` callback turns back into the `Arc`.
+            unsafe { CGDataProvider::with_data(info, data_ptr, len, Some(release)).unwrap() }
         };
 
         // `CGBitmapInfo` consists of a combination of `CGImageAlphaInfo`, `CGImageComponentInfo`
@@ -333,12 +399,12 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
 
         let image = unsafe {
             CGImage::new(
-                self.imp.width,
-                self.imp.height,
+                imp.width,
+                imp.height,
                 8,
                 32,
-                self.imp.width * 4,
-                Some(&self.imp.color_space),
+                imp.width * 4,
+                Some(&imp.color_space),
                 bitmap_info,
                 Some(&data_provider),
                 ptr::null(),
@@ -355,9 +421,11 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> BufferInterface for BufferImpl<'_,
         CATransaction::setDisableActions(true);
 
         // SAFETY: The contents is `CGImage`, which is a valid class for `contents`.
-        unsafe { self.imp.layer.setContents(Some(image.as_ref())) };
+        unsafe { imp.layer.setContents(Some(image.as_ref())) };
 
         CATransaction::commit();
+
+        imp.back_is_presented = true;
         Ok(())
     }
 
