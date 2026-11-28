@@ -3,12 +3,12 @@ use crate::backend_interface::*;
 use crate::error::InitError;
 use crate::{util, Rect, SoftBufferError};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadMarker, Message};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
-    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGImageComponentInfo, CGImagePixelFormatInfo,
+    kCGColorSpaceSRGB, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGImageComponentInfo, CGImagePixelFormatInfo,
 };
 use objc2_foundation::{
     ns_string, NSDictionary, NSKeyValueChangeKey, NSKeyValueChangeNewKey,
@@ -18,7 +18,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCAGravityTopLeft, CALayer, CATransaction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::{self, size_of};
@@ -148,7 +148,8 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
             None,
         ))?;
 
-        let root_layer = match window_src.window_handle()?.as_raw() {
+        // Whether the pixels are sRGB, see `color_space` below.
+        let (root_layer, srgb) = match window_src.window_handle()?.as_raw() {
             RawWindowHandle::AppKit(handle) => {
                 // SAFETY: The pointer came from `WindowHandle`, which ensures that the
                 // `AppKitWindowHandle` contains a valid pointer to an `NSView`.
@@ -159,9 +160,13 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
                 // Force the view to become layer backed
                 let _: () = unsafe { msg_send![view, setWantsLayer: Bool::YES] };
 
+                // Make the window's backing store sRGB, the same as our pixels (see
+                // `color_space` below).
+                set_window_srgb(view);
+
                 // SAFETY: `-[NSView layer]` returns an optional `CALayer`
                 let layer: Option<Retained<CALayer>> = unsafe { msg_send![view, layer] };
-                layer.expect("failed making the view layer-backed")
+                (layer.expect("failed making the view layer-backed"), true)
             }
             RawWindowHandle::UiKit(handle) => {
                 // SAFETY: The pointer came from `WindowHandle`, which ensures that the
@@ -172,7 +177,7 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
 
                 // SAFETY: `-[UIView layer]` returns `CALayer`
                 let layer: Retained<CALayer> = unsafe { msg_send![view, layer] };
-                layer
+                (layer, false)
             }
             _ => return Err(InitError::Unsupported(window_src)),
         };
@@ -236,7 +241,18 @@ impl<D: HasDisplayHandle, W: HasWindowHandle> SurfaceInterface<D, W> for CGImpl<
         layer.setContentsGravity(unsafe { kCAGravityTopLeft });
 
         // Initialize color space here, to reduce work later on.
-        let color_space = CGColorSpace::new_device_rgb().unwrap();
+        //
+        // On macOS the pixels are sRGB, and so is the window's backing store (set above). When
+        // the color space of the image differs from the backing store's (by default that of the
+        // screen, e.g. Display P3), Core Animation converts every frame on the CPU when
+        // committing the transaction; that conversion was the most expensive part of
+        // presenting. With both in sRGB the image is copied as-is, and the window server
+        // converts to the screen's color space on the GPU while compositing.
+        let color_space = if srgb {
+            CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap()
+        } else {
+            CGColorSpace::new_device_rgb().unwrap()
+        };
 
         // Grab initial width and height from the layer (whose properties have just been initialized
         // by the observer using `NSKeyValueObservingOptionInitial`).
@@ -320,6 +336,26 @@ struct FramePool(Mutex<Vec<Box<[u32]>>>);
 impl fmt::Debug for FramePool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FramePool").finish_non_exhaustive()
+    }
+}
+
+/// Make the backing store of the view's window sRGB. Done with messages to avoid importing
+/// `objc2-app-kit`; without a window (or AppKit) nothing changes.
+fn set_window_srgb(view: &NSObject) {
+    let name = CStr::from_bytes_with_nul(b"NSColorSpace\0").unwrap();
+    let Some(class) = AnyClass::get(name) else {
+        return;
+    };
+    // SAFETY: `-[NSView window]` returns an optional `NSWindow`.
+    let window: Option<Retained<NSObject>> = unsafe { msg_send![view, window] };
+    let Some(window) = window else {
+        return;
+    };
+    // SAFETY: `+[NSColorSpace sRGBColorSpace]` returns an `NSColorSpace`, which is what
+    // `-[NSWindow setColorSpace:]` takes.
+    unsafe {
+        let srgb: Retained<NSObject> = msg_send![class, sRGBColorSpace];
+        let _: () = msg_send![&window, setColorSpace: &*srgb];
     }
 }
 
